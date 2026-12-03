@@ -1,0 +1,135 @@
+name: NL Universal Cloud Converter & Standby Engine
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode: convert | standby"
+        required: true
+        default: "convert"
+        type: choice
+        options:
+          - convert
+          - standby
+      job_id:
+        description: "Unique conversion job ID (mode=convert)"
+        required: false
+        default: ""
+        type: string
+      job_url:
+        description: "Direct URL to conversion job JSON (mode=convert)"
+        required: false
+        default: ""
+        type: string
+      warm_id:
+        description: "Admin pre-warm standby slot ID (mode=standby)"
+        required: false
+        default: ""
+        type: string
+      need_office:
+        description: "Install LibreOffice for DOCX/PPTX/XLSX -> PDF"
+        required: false
+        default: "false"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  run_engine:
+    name: NL Cloud Converter (${{ inputs.mode }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip wheels
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: nl-pip-v2-${{ runner.os }}
+          restore-keys: nl-pip-v2-
+
+      - name: Ensure FFmpeg & Arabic shaping libraries
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! dpkg -s libraqm0 >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-dejavu-core
+          fi
+
+      - name: Install LibreOffice only when Office conversion or Standby is requested
+        if: inputs.need_office == 'true' || inputs.mode == 'standby'
+        run: |
+          if ! command -v libreoffice >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress
+          fi
+
+      - name: Install Python dependencies
+        run: |
+          pip install -q pillow numpy scipy opencv-python-headless fonttools arabic-reshaper python-bidi huggingface_hub
+
+      - name: Restore cached NL Studio assets (for Standby Editorial support)
+        if: inputs.mode == 'standby'
+        uses: actions/cache@v5
+        with:
+          path: |
+            .render_work/editorial_assets
+            .render_work/fonts
+          key: nl-studio-assets-v1
+
+      - name: Sync studio assets during Standby warm-up
+        if: inputs.mode == 'standby'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py --sync-assets --work-dir .render_work
+
+      - name: Execute Direct Cloud Conversion
+        if: inputs.mode == 'convert'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/universal_converter_runner.py \
+            --convert \
+            --job-id "${{ inputs.job_id }}" \
+            --job-url "${{ inputs.job_url }}" \
+            --run-id "${{ github.run_id }}" \
+            --work-dir .render_work
+
+      - name: Execute Admin Pre-Warm Standby Loop (max 10 min idle)
+        if: inputs.mode == 'standby'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/universal_converter_runner.py \
+            --standby \
+            --warm-id "${{ inputs.warm_id }}" \
+            --max-wait-sec 600 \
+            --run-id "${{ github.run_id }}" \
+            --work-dir .render_work
+
+      - name: Report failure on error
+        if: failure() && inputs.mode == 'convert' && inputs.job_id != ''
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/universal_converter_runner.py \
+            --mark-failed "Cloud conversion failed. Check runner logs." \
+            --job-id "${{ inputs.job_id }}" \
+            --run-id "${{ github.run_id }}" \
+            --work-dir .render_work
