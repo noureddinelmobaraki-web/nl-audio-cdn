@@ -1,0 +1,73 @@
+name: NL Audio Edit Cloud Render (FFmpeg DSP)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique Audio Edit cloud job ID"
+        required: true
+        type: string
+      job_url:
+        description: "Direct URL to Audio Edit DSP job JSON on Hugging Face"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  render_audio:
+    name: Process Audio Studio Job
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip wheels
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/pip
+          key: nl-pip-v2-${{ runner.os }}
+          restore-keys: nl-pip-v2-
+
+      - name: Ensure FFmpeg is available
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+
+      - name: Install lightweight HF client
+        run: |
+          pip install -q huggingface_hub
+
+      - name: Run Audio Studio Cloud DSP
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/audio_cloud_runner.py \
+            --job-id "${{ inputs.job_id }}" \
+            --job-url "${{ inputs.job_url }}" \
+            --run-id "${{ github.run_id }}" \
+            --work-dir .render_work
+
+      - name: Report failure on error
+        if: failure()
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/audio_cloud_runner.py \
+            --mark-failed "Audio cloud processing failed. Check runner logs." \
+            --job-id "${{ inputs.job_id }}" \
+            --run-id "${{ github.run_id }}" \
+            --work-dir .render_work
