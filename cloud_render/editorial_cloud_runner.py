@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -156,6 +157,13 @@ def emit_ass_tel(*args: Any, **kwargs: Any) -> None:
     return None
 
 
+def rel(path_val: Any) -> str:
+    try:
+        return str(Path(path_val).resolve().relative_to(WORK.resolve()))
+    except Exception:
+        return str(path_val)
+
+
 def mirror_output_file(src_path: Any, *args: Any, **kwargs: Any) -> str:
     return str(src_path)
 
@@ -187,7 +195,7 @@ def _xp_font_supports_arabic(font_path: str) -> bool:
     return ok
 
 
-def _xp_get_pil_font(font_path: str, size: int) -> Any:
+def _xp_get_pil_font(font_path: str, size: int, *args: Any, **kwargs: Any) -> Any:
     sz = max(8, int(round(size)))
     key = (str(font_path or ""), sz)
     cached = _XP_PIL_FONT_CACHE.get(key)
@@ -223,7 +231,7 @@ def _xp_get_pil_font(font_path: str, size: int) -> Any:
     return fnt
 
 
-def _xp_prepare_text_for_pil(text: str) -> str:
+def _xp_prepare_text_for_pil(text: str, font_path: Any = None, *args: Any, **kwargs: Any) -> str:
     s = str(text or "")
     if not s or _xp_has_raqm() or not _XP_HAS_ARABIC_CHARS_RX.search(s):
         return s
@@ -237,10 +245,57 @@ def _xp_prepare_text_for_pil(text: str) -> str:
     return s
 
 
-def _xp_reorder_row_bidi(tokens: List[Any], is_rtl: bool = False) -> List[Any]:
-    if not tokens:
+def _get_word_script(word: str) -> str:
+    s = str(word or "")
+    if _XP_HAS_ARABIC_CHARS_RX.search(s):
+        return "ar"
+    if re.search(r"[A-Za-z]", s):
+        return "en"
+    return "other"
+
+
+def _xp_reorder_row_bidi(row_items, line_is_rtl: bool):
+    """Returns visual left-to-right token list preserving embedded EN runs in RTL lines and embedded AR runs in LTR lines."""
+    if not row_items:
         return []
-    return list(reversed(tokens)) if is_rtl else list(tokens)
+    if line_is_rtl:
+        chunks = []
+        ltr_run = []
+        for item in row_items:
+            wtxt = item[1]
+            sc = _get_word_script(wtxt)
+            is_ltr_tok = (sc == "en") or (bool(ltr_run) and sc == "other" and any(ch.isdigit() or ch in ".:/-+_%#@&" for ch in str(wtxt)))
+            if is_ltr_tok:
+                ltr_run.append((item, False))
+            else:
+                if ltr_run:
+                    chunks.append(ltr_run)
+                    ltr_run = []
+                chunks.append([(item, True)])
+        if ltr_run:
+            chunks.append(ltr_run)
+        chunks.reverse()
+        out = []
+        for ch in chunks:
+            out.extend(ch)
+        return out
+    else:
+        out = []
+        rtl_run = []
+        for item in row_items:
+            sc = _get_word_script(item[1])
+            if sc == "ar":
+                rtl_run.append((item, True))
+            else:
+                if rtl_run:
+                    rtl_run.reverse()
+                    out.extend(rtl_run)
+                    rtl_run = []
+                out.append((item, False))
+        if rtl_run:
+            rtl_run.reverse()
+            out.extend(rtl_run)
+        return out
 
 
 def _scan_fonts(force: bool = False) -> Dict[str, str]:
@@ -381,73 +436,182 @@ def _parse_retro_cues(raw_text: str) -> List[Dict[str, Any]]:
     return cues
 
 
-def get_smart_gpu_encoder_args(quality_preset: str = "high", fps: int = 60, **kwargs: Any) -> List[str]:
+def get_smart_gpu_encoder_args(
+    codec: str = "h264",
+    quality: str = "1080p",
+    quality_preset: str = "high",
+    force_cpu: bool = True,
+    fast_preset: bool = True,
+    gop: Optional[int] = None,
+    threads: Optional[int] = None,
+    **kwargs: Any,
+) -> List[str]:
+    """Deterministic high-quality CPU libx264 encoder matching ass.py call signature."""
     crf = "17" if str(quality_preset).lower() in ("master", "ultra") else "19"
-    preset = os.environ.get("NL_X264_PRESET", "medium")
-    return [
+    preset = os.environ.get("NL_X264_PRESET", "veryfast" if fast_preset else "medium")
+    args = [
         "-c:v", "libx264",
         "-preset", preset,
         "-crf", crf,
         "-pix_fmt", "yuv420p",
         "-profile:v", "high",
-        "-movflags", "+faststart",
     ]
+    if gop:
+        args.extend(["-g", str(max(12, int(gop)))])
+    if threads:
+        args.extend(["-threads", str(max(1, int(threads)))])
+    args.extend(["-movflags", "+faststart"])
+    return args
 
 
-def _get_verified_h264_encoder_args(quality_preset: str = "high", fps: int = 60, **kwargs: Any) -> List[str]:
-    return get_smart_gpu_encoder_args(quality_preset=quality_preset, fps=fps, **kwargs)
+def _get_verified_h264_encoder_args(
+    quality: str = "1080p",
+    quality_preset: str = "high",
+    fast_preset: bool = True,
+    gop: Optional[int] = None,
+    threads: Optional[int] = None,
+    log_fn: Any = None,
+    **kwargs: Any,
+) -> List[str]:
+    return get_smart_gpu_encoder_args(
+        quality=quality,
+        quality_preset=quality_preset,
+        fast_preset=fast_preset,
+        gop=gop,
+        threads=threads,
+    )
 
 
-def _run_cancellable_ffmpeg(cmd: List[str], job: Optional[dict] = None, timeout: int = 3600, **kwargs: Any) -> subprocess.CompletedProcess:
-    if _is_job_cancelled(job):
-        raise ClusterCancelledError("Job cancelled before FFmpeg launch")
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-
-
-def _spawn_ffmpeg_pipe_session(
+def _run_cancellable_ffmpeg(
     cmd: List[str],
     job: Optional[dict] = None,
-    stderr_log_path: Optional[Path] = None,
+    timeout: float = 300.0,
     **kwargs: Any,
-) -> Dict[str, Any]:
-    log_fp = None
-    if stderr_log_path is not None:
-        Path(stderr_log_path).parent.mkdir(parents=True, exist_ok=True)
-        log_fp = open(stderr_log_path, "wb")
-        stderr_target = log_fp
-    else:
-        stderr_target = subprocess.PIPE
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_target)
-    return {"proc": proc, "log_fp": log_fp, "stderr_log_path": str(stderr_log_path or ""), "cmd": cmd}
+) -> Tuple[int, str]:
+    """Exact ass.py contract: returns (returncode, stderr_text)."""
+    if _is_job_cancelled(job):
+        raise ClusterCancelledError("Job cancelled before FFmpeg launch")
+    proc = subprocess.Popen(
+        list(cmd),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    err_chunks: List[bytes] = []
 
-
-def _close_ffmpeg_pipe_session(session: Dict[str, Any], job: Optional[dict] = None, timeout: int = 600, **kwargs: Any) -> int:
-    proc: subprocess.Popen = session["proc"]
-    try:
-        if proc.stdin:
-            proc.stdin.flush()
-            proc.stdin.close()
-    except Exception:
-        pass
-    rc = proc.wait(timeout=timeout)
-    log_fp = session.get("log_fp")
-    if log_fp is not None:
+    def _drain() -> None:
         try:
-            log_fp.close()
+            if proc.stderr is not None:
+                while True:
+                    blk = proc.stderr.read(4096)
+                    if not blk:
+                        break
+                    err_chunks.append(blk)
         except Exception:
             pass
-    if rc != 0:
-        err_tail = ""
-        lp = session.get("stderr_log_path")
-        if lp and Path(lp).is_file():
-            err_tail = Path(lp).read_text(encoding="utf-8", errors="ignore")[-1200:]
-        elif proc.stderr:
+
+    t_err = threading.Thread(target=_drain, daemon=True)
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=max(5.0, float(timeout or 300.0)))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        rc = -9
+    finally:
+        t_err.join(timeout=5.0)
+        for stream in (proc.stdout, proc.stderr):
             try:
-                err_tail = proc.stderr.read().decode("utf-8", errors="ignore")[-1200:]
+                if stream is not None and not stream.closed:
+                    stream.close()
             except Exception:
                 pass
-        raise RuntimeError(f"FFmpeg pipe exited with code {rc}: {err_tail}")
-    return rc
+    return int(rc if rc is not None else -1), b"".join(err_chunks).decode("utf-8", errors="ignore")
+
+
+def _spawn_ffmpeg_pipe_session(ff_cmd: List[str], **kwargs: Any) -> Tuple[subprocess.Popen, List[bytes], threading.Thread]:
+    """Exact ass.py contract: returns (proc, err_chunks, err_thread)."""
+    proc = subprocess.Popen(
+        list(ff_cmd),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        bufsize=2 * 1024 * 1024,
+    )
+    err_chunks: List[bytes] = []
+
+    def _drain_stderr() -> None:
+        try:
+            if proc.stderr is not None:
+                while True:
+                    blk = proc.stderr.read(4096)
+                    if not blk:
+                        break
+                    err_chunks.append(blk)
+        except Exception:
+            pass
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+    return proc, err_chunks, err_thread
+
+
+def _close_ffmpeg_pipe_session(
+    proc: Optional[subprocess.Popen],
+    err_chunks: Optional[List[bytes]],
+    err_thread: Optional[threading.Thread],
+    cancel_kill: bool = False,
+    timeout: int = 180,
+    **kwargs: Any,
+) -> Tuple[int, str]:
+    """Exact ass.py contract: returns (rc, stderr_text)."""
+    if proc is None:
+        return 0, ""
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            try:
+                proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if cancel_kill and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        rc = proc.wait(timeout=max(1, int(timeout or 180)))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            rc = proc.wait(timeout=10)
+        except Exception:
+            rc = -9
+    except Exception:
+        rc = proc.poll() if proc.poll() is not None else -1
+
+    if err_thread is not None:
+        try:
+            err_thread.join(timeout=5.0)
+        except Exception:
+            pass
+    try:
+        if proc.stderr is not None and not proc.stderr.closed:
+            proc.stderr.close()
+    except Exception:
+        pass
+    err_txt = b"".join(err_chunks or []).decode("utf-8", errors="ignore")
+    return int(rc if rc is not None else -1), err_txt
 
 
 def xp_finalize_mux(
@@ -456,6 +620,8 @@ def xp_finalize_mux(
     out_path: Any,
     job: Optional[dict] = None,
     audio_bitrate: str = "320k",
+    target_dur: Optional[float] = None,
+    copy_video: bool = True,
     **kwargs: Any,
 ) -> str:
     v_path = Path(video_path)
@@ -468,14 +634,14 @@ def xp_finalize_mux(
             "-i", str(v_path),
             "-i", str(a_path),
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "copy",
+            "-c:v", "copy" if copy_video else "libx264",
             "-c:a", "aac", "-b:a", str(audio_bitrate), "-ar", "48000",
             "-shortest", "-movflags", "+faststart",
             str(o_path),
         ]
-        res = _run_cancellable_ffmpeg(cmd, job=job)
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg mux failed: {res.stderr[-800:]}")
+        rc, err = _run_cancellable_ffmpeg(cmd, job=job, timeout=600.0)
+        if rc != 0:
+            raise RuntimeError(f"FFmpeg mux failed (rc={rc}): {err[-800:]}")
     else:
         if v_path.resolve() != o_path.resolve():
             shutil.copy2(v_path, o_path)
@@ -864,6 +1030,7 @@ def write_and_upload_status(
     download_url: str = "",
     error: str = "",
     extra: Optional[Dict[str, Any]] = None,
+    run_id: str = "",
 ) -> None:
     payload: Dict[str, Any] = {
         "job_id": job_id,
@@ -873,6 +1040,9 @@ def write_and_upload_status(
         "error": error,
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    eff_run_id = str(run_id or os.environ.get("GITHUB_RUN_ID") or "").strip()
+    if eff_run_id:
+        payload["github_run_id"] = eff_run_id
     if extra:
         payload.update(extra)
     st_file = work_dir / "jobs" / f"status_{job_id}.json"
@@ -894,6 +1064,7 @@ def main() -> int:
     ap.add_argument("--hf-repo", default=os.environ.get("NL_HF_RENDERS_REPO", "Nordinegb/nl-studio-assets"))
     ap.add_argument("--job-url", default="")
     ap.add_argument("--job-id", default="")
+    ap.add_argument("--run-id", default="")
     ap.add_argument("--sync-assets", action="store_true")
     ap.add_argument("--plan", action="store_true")
     ap.add_argument("--render-slice", action="store_true")
