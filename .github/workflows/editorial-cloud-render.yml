@@ -12,9 +12,9 @@ on:
         required: true
         type: string
       slices:
-        description: "Number of parallel CPU runners (1-4)"
+        description: "Max parallel CPU runners ceiling for Auto-Scaling (1-12)"
         required: false
-        default: "4"
+        default: "12"
         type: string
 
 permissions:
@@ -62,7 +62,7 @@ jobs:
           path: |
             .render_work/editorial_assets
             .render_work/fonts
-          key: nl-studio-assets-v1
+          key: nl-studio-assets-v2
 
       - name: Sync missing studio assets from Hugging Face
         env:
@@ -83,7 +83,7 @@ jobs:
             --job-id "${{ inputs.job_id }}" \
             --job-url "${{ inputs.job_url }}" \
             --run-id "${{ github.run_id }}" \
-            --total-slices "${{ inputs.slices || '4' }}" \
+            --total-slices "${{ inputs.slices || '12' }}" \
             --work-dir .render_work)
           echo "Plan: $PLAN_JSON"
           echo "matrix=$(echo "$PLAN_JSON" | jq -c '.matrix')" >> "$GITHUB_OUTPUT"
@@ -132,7 +132,7 @@ jobs:
           path: |
             .render_work/editorial_assets
             .render_work/fonts
-          key: nl-studio-assets-v1
+          key: nl-studio-assets-v2
 
       - name: Ensure studio assets present
         env:
@@ -169,7 +169,7 @@ jobs:
     needs: [plan, render_slices]
     if: always() && needs.plan.result != 'cancelled' && needs.render_slices.result != 'cancelled'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
