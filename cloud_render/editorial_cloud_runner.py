@@ -107,7 +107,52 @@ def _is_job_cancelled(job: Optional[dict] = None) -> bool:
     return bool(job and job.get("_cancelled"))
 
 
+_LIVE_TEL_STATE: Dict[str, Any] = {
+    "enabled": False,
+    "work_dir": None,
+    "hf_repo": "",
+    "job_id": "",
+    "last_push_ts": 0.0,
+    "last_pct": -1,
+}
+
+
 def emit_ass_tel(*args: Any, **kwargs: Any) -> None:
+    """Streams live per-frame render progress from Slice 0 into HF status.json (throttled)."""
+    if not _LIVE_TEL_STATE.get("enabled"):
+        return None
+    try:
+        raw_pct = float(kwargs.get("pct", 0.0) or 0.0)
+        # Map slice pct (0..100) into global pipeline progress (26..81)
+        global_pct = int(round(26 + max(0.0, min(100.0, raw_pct)) * 0.55))
+        now = time.time()
+        last_ts = float(_LIVE_TEL_STATE.get("last_push_ts") or 0.0)
+        last_pct = int(_LIVE_TEL_STATE.get("last_pct") or -1)
+        if global_pct <= last_pct:
+            return None
+        if (now - last_ts) < 10.0 and (global_pct - last_pct) < 8:
+            return None
+        _LIVE_TEL_STATE["last_push_ts"] = now
+        _LIVE_TEL_STATE["last_pct"] = global_pct
+        extra: Dict[str, Any] = {}
+        if kwargs.get("stage"):
+            extra["stage"] = str(kwargs["stage"])
+        if kwargs.get("current_fps") is not None:
+            extra["current_fps"] = kwargs["current_fps"]
+        if kwargs.get("frame") is not None:
+            extra["frame"] = kwargs["frame"]
+        if kwargs.get("total_frames") is not None:
+            extra["total_frames"] = kwargs["total_frames"]
+        write_and_upload_status(
+            _LIVE_TEL_STATE["work_dir"],
+            _LIVE_TEL_STATE["hf_repo"],
+            _LIVE_TEL_STATE["job_id"],
+            state="rendering",
+            progress=global_pct,
+            extra=extra,
+        )
+    except Exception:
+        pass
     return None
 
 
@@ -894,7 +939,7 @@ def main() -> int:
         print(json.dumps(plan))
         write_and_upload_status(
             work_dir, args.hf_repo, job_id,
-            state="rendering", progress=10,
+            state="rendering", progress=25,
             extra={"total_frames": total_frames, "fps": fps, "slices": slices},
         )
         return 0
@@ -914,9 +959,25 @@ def main() -> int:
         p["_cluster_node_index"] = idx
         p["_cluster_video_only"] = True
 
+        if idx == 0:
+            _LIVE_TEL_STATE.update({
+                "enabled": True,
+                "work_dir": work_dir,
+                "hf_repo": args.hf_repo,
+                "job_id": job_id,
+                "last_push_ts": 0.0,
+                "last_pct": 25,
+            })
+            write_and_upload_status(
+                work_dir, args.hf_repo, job_id,
+                state="rendering", progress=28,
+                extra={"slices": n_slices, "total_frames": total_frames},
+            )
         job = {"id": job_id, "log": [], "files": []}
         t_start = time.time()
         out_file = mod.render_editorial_liquid_video(job, p)
+        if idx == 0:
+            _LIVE_TEL_STATE["enabled"] = False
         elapsed = round(time.time() - t_start, 2)
         target_slice = work_dir / "outputs" / f"slice_{idx:02d}.mp4"
         if Path(out_file).resolve() != target_slice.resolve():
@@ -925,6 +986,11 @@ def main() -> int:
         return 0
 
     if args.concat_and_upload:
+        write_and_upload_status(
+            work_dir, args.hf_repo, job_id,
+            state="rendering", progress=85,
+            extra={"stage": "concat_and_mux"},
+        )
         slices_dir = Path(args.slices_dir).resolve()
         slice_files = sorted(slices_dir.rglob("slice_*.mp4"))
         if not slice_files:
@@ -953,6 +1019,11 @@ def main() -> int:
         xp_finalize_mux(merged_video, aud_path, final_mp4, audio_bitrate="320k")
 
         size_mb = round(final_mp4.stat().st_size / (1024 * 1024), 2)
+        write_and_upload_status(
+            work_dir, args.hf_repo, job_id,
+            state="rendering", progress=94,
+            extra={"stage": "uploading", "size_mb": size_mb},
+        )
         download_url = upload_to_hf_dataset(
             final_mp4, args.hf_repo, f"cloud-renders/{job_id}/{final_mp4.name}"
         )
