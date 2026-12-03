@@ -1,0 +1,195 @@
+name: NL Editorial Cloud Render (4-Way Parallel FFmpeg)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique cloud render job ID"
+        required: true
+        type: string
+      job_url:
+        description: "Direct URL to the job JSON config on Hugging Face"
+        required: true
+        type: string
+      slices:
+        description: "Number of parallel CPU runners (1-4)"
+        required: false
+        default: "4"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan & Sync Assets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      slices: ${{ steps.plan.outputs.slices }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system media & Arabic shaping libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-dejavu-core
+
+      - name: Install Python runtime dependencies
+        run: |
+          pip install --quiet --upgrade pip
+          pip install --quiet pillow numpy scipy opencv-python-headless fonttools arabic-reshaper python-bidi huggingface_hub
+
+      - name: Restore cached NL Studio assets (fonts, overlays, frames)
+        uses: actions/cache@v4
+        with:
+          path: |
+            .render_work/editorial_assets
+            .render_work/fonts
+          key: nl-studio-assets-v1
+
+      - name: Sync missing studio assets from Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py --sync-assets --work-dir .render_work
+
+      - name: Plan parallel frame slices
+        id: plan
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          PLAN_JSON=$(python3 cloud_render/editorial_cloud_runner.py \
+            --plan \
+            --job-id "${{ inputs.job_id }}" \
+            --job-url "${{ inputs.job_url }}" \
+            --total-slices "${{ inputs.slices || '4' }}" \
+            --work-dir .render_work)
+          echo "Plan: $PLAN_JSON"
+          echo "matrix=$(echo "$PLAN_JSON" | jq -c '.matrix')" >> "$GITHUB_OUTPUT"
+          echo "slices=$(echo "$PLAN_JSON" | jq -r '.slices')" >> "$GITHUB_OUTPUT"
+
+  render_slices:
+    name: Render Slice ${{ matrix.slice }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        slice: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install system media & Arabic shaping libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-dejavu-core
+
+      - name: Install Python runtime dependencies
+        run: |
+          pip install --quiet pillow numpy scipy opencv-python-headless fonttools arabic-reshaper python-bidi huggingface_hub
+
+      - name: Restore cached NL Studio assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            .render_work/editorial_assets
+            .render_work/fonts
+          key: nl-studio-assets-v1
+
+      - name: Ensure studio assets present
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py --sync-assets --work-dir .render_work
+
+      - name: Render assigned frame slice
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_X264_PRESET: "medium"
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py \
+            --render-slice \
+            --job-id "${{ inputs.job_id }}" \
+            --job-url "${{ inputs.job_url }}" \
+            --slice-index "${{ matrix.slice }}" \
+            --total-slices "${{ needs.plan.outputs.slices }}" \
+            --work-dir .render_work
+
+      - name: Upload rendered video slice
+        uses: actions/upload-artifact@v4
+        with:
+          name: slice-${{ matrix.slice }}
+          path: .render_work/outputs/slice_*.mp4
+          retention-days: 1
+
+  finalize:
+    name: Concat, Mux Audio & Publish
+    needs: [plan, render_slices]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & HF client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install --quiet pillow huggingface_hub
+
+      - name: Report failure if any slice failed
+        if: needs.plan.result != 'success' || needs.render_slices.result != 'success'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py \
+            --mark-failed "One or more parallel render slices failed. Check GitHub Actions logs." \
+            --job-id "${{ inputs.job_id }}" \
+            --work-dir .render_work
+          exit 1
+
+      - name: Download all rendered slices
+        uses: actions/download-artifact@v4
+        with:
+          path: .render_work/slices
+          pattern: slice-*
+
+      - name: Lossless FFmpeg concat, AAC 320k audio mux & HF publish
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_WRITE_TOKEN: ${{ secrets.HF_WRITE_TOKEN }}
+          NL_HF_RENDERS_REPO: ${{ vars.NL_HF_RENDERS_REPO || 'Nordinegb/nl-studio-assets' }}
+        run: |
+          python3 cloud_render/editorial_cloud_runner.py \
+            --concat-and-upload \
+            --job-id "${{ inputs.job_id }}" \
+            --job-url "${{ inputs.job_url }}" \
+            --slices-dir .render_work/slices \
+            --work-dir .render_work
