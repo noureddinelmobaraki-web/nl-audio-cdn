@@ -1120,7 +1120,7 @@ def main() -> int:
     ap.add_argument("--concat-and-upload", action="store_true")
     ap.add_argument("--mark-failed", default="")
     ap.add_argument("--slice-index", type=int, default=0)
-    ap.add_argument("--total-slices", type=int, default=4)
+    ap.add_argument("--total-slices", type=int, default=12)
     ap.add_argument("--slices-dir", default="")
     args = ap.parse_args()
 
@@ -1145,9 +1145,34 @@ def main() -> int:
     job_id = str(args.job_id or raw_payload.get("job_id") or "ed_cloud")
     p = _hydrate_remote_media(raw_payload, work_dir)
 
+    def _compute_smart_autoscaling_slices(dur_sec: float, total_frames: int, quality: str, requested_max: int) -> int:
+        """
+        Smart Auto-Scaling Matrix Planner (1..12 GitHub Actions runners):
+        - Leaves >=8 of 20 account runners free for Converter/VidEdit/AudioEdit/Standby.
+        - Enforces >=60 frames per slice so short clips never produce empty/tiny chunks.
+        """
+        q = str(quality or "1080p").lower()
+        is_hi_res = q in ("1440p", "4k")
+        if dur_sec <= 20.0 or total_frames < 180:
+            target = 1
+        elif dur_sec <= 60.0:
+            target = 4 if is_hi_res else 2
+        elif dur_sec <= 150.0:
+            target = 8 if is_hi_res else 4
+        elif dur_sec <= 300.0:
+            target = 12 if is_hi_res else 8
+        else:
+            target = 12
+        # Hard guard: at least 60 frames per slice & never exceed 12
+        max_by_frames = max(1, total_frames // 60)
+        cap = max(1, min(12, requested_max if requested_max > 0 else 12, max_by_frames))
+        return max(1, min(cap, target))
+
     if args.plan:
         total_frames, fps, total_dur = _compute_total_frames(p)
-        slices = 1 if total_dur <= 15.0 else max(1, min(8, int(args.total_slices)))
+        q_res = str(p.get("quality") or (p.get("editorial_config") or {}).get("quality") or "1080p").lower()
+        req_slices = int(args.total_slices) if int(args.total_slices) > 0 else 12
+        slices = _compute_smart_autoscaling_slices(total_dur, total_frames, q_res, req_slices)
         plan = {
             "job_id": job_id,
             "total_frames": total_frames,
@@ -1237,8 +1262,42 @@ def main() -> int:
             raise RuntimeError(f"FFmpeg concat failed: {res.stderr[-800:]}")
 
         aud_path = str(p.get("audio") or p.get("audio_path") or (p.get("editorial_config") or {}).get("audioFile") or "")
+        cfg_ed = p.get("editorial_config") or {}
+        req_codec = str(p.get("video_codec") or cfg_ed.get("cloudVideoCodec") or "hevc").strip().lower()
+        q_res = str(p.get("quality") or cfg_ed.get("quality") or "1080p").lower()
         final_mp4 = work_dir / "outputs" / f"NL_Editorial_{job_id}.mp4"
-        xp_finalize_mux(merged_video, aud_path, final_mp4, audio_bitrate="320k")
+
+        if req_codec in ("hevc", "h265", "x265"):
+            write_and_upload_status(
+                work_dir, args.hf_repo, job_id,
+                state="rendering", progress=88,
+                extra={"stage": "ضغط استوديو فائق الكفاءة (H.265 HEVC) + دمج الصوت..."},
+            )
+            hevc_max = {"720p": "4500k", "1080p": "8500k", "1440p": "14M", "4k": "22M"}.get(q_res, "8500k")
+            hevc_buf = {"720p": "9000k", "1080p": "17M", "1440p": "28M", "4k": "44M"}.get(q_res, "17M")
+            hevc_cmd = [
+                "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(merged_video),
+            ]
+            if aud_path and Path(aud_path).is_file():
+                hevc_cmd.extend(["-i", str(aud_path), "-map", "0:v:0", "-map", "1:a:0"])
+            else:
+                hevc_cmd.extend(["-map", "0:v:0"])
+            hevc_cmd.extend([
+                "-c:v", "libx265", "-preset", "medium", "-crf", "22",
+                "-maxrate", hevc_max, "-bufsize", hevc_buf,
+                "-pix_fmt", "yuv420p", "-tag:v", "hvc1",
+                "-x265-params", "log-level=error",
+            ])
+            if aud_path and Path(aud_path).is_file():
+                hevc_cmd.extend(["-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-shortest"])
+            hevc_cmd.extend(["-movflags", "+faststart", str(final_mp4)])
+            rc_h, err_h = _run_cancellable_ffmpeg(hevc_cmd, timeout=3600.0)
+            if rc_h != 0 or not final_mp4.is_file():
+                print(f"[warn] libx265 fallback to H.264 copy (rc={rc_h}): {err_h[-400:]}", file=sys.stderr)
+                xp_finalize_mux(merged_video, aud_path, final_mp4, audio_bitrate="320k")
+        else:
+            xp_finalize_mux(merged_video, aud_path, final_mp4, audio_bitrate="320k")
 
         size_mb = round(final_mp4.stat().st_size / (1024 * 1024), 2)
         write_and_upload_status(
