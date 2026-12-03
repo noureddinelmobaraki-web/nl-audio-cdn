@@ -681,6 +681,10 @@ def normalize_editorial_payload(payload: Dict[str, Any]) -> Dict[str, Any]:
         p["cues"] = cues
         cfg["lines"] = cues
 
+    # Bridge custom uploaded PNG frame key from cloudRenderMapper.ts
+    if cfg.get("coverFrameImage") and not cfg.get("coverFrameFile"):
+        cfg["coverFrameFile"] = cfg["coverFrameImage"]
+
     # Safety unit normalization even if passed directly in editorial_config
     if cfg.get("shiftDuration") is not None and float(cfg["shiftDuration"]) > 10.0:
         cfg["shiftDuration"] = round(float(cfg["shiftDuration"]) / 1000.0, 4)
