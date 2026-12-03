@@ -30,19 +30,19 @@ jobs:
       slices: ${{ steps.plan.outputs.slices }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pip
-          key: nl-pip-v1-${{ runner.os }}
-          restore-keys: nl-pip-v1-
+          key: nl-pip-v2-${{ runner.os }}
+          restore-keys: nl-pip-v2-
 
       - name: Ensure FFmpeg & Arabic shaping libraries (fast check)
         run: |
@@ -57,7 +57,7 @@ jobs:
           pip install -q pillow numpy scipy opencv-python-headless fonttools arabic-reshaper python-bidi huggingface_hub
 
       - name: Restore cached NL Studio assets (fonts, overlays, frames)
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             .render_work/editorial_assets
@@ -82,6 +82,7 @@ jobs:
             --plan \
             --job-id "${{ inputs.job_id }}" \
             --job-url "${{ inputs.job_url }}" \
+            --run-id "${{ github.run_id }}" \
             --total-slices "${{ inputs.slices || '4' }}" \
             --work-dir .render_work)
           echo "Plan: $PLAN_JSON"
@@ -99,19 +100,19 @@ jobs:
         slice: ${{ fromJson(needs.plan.outputs.matrix) }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pip
-          key: nl-pip-v1-${{ runner.os }}
-          restore-keys: nl-pip-v1-
+          key: nl-pip-v2-${{ runner.os }}
+          restore-keys: nl-pip-v2-
 
       - name: Ensure FFmpeg & Arabic shaping libraries (fast check)
         run: |
@@ -126,7 +127,7 @@ jobs:
           pip install -q pillow numpy scipy opencv-python-headless fonttools arabic-reshaper python-bidi huggingface_hub
 
       - name: Restore cached NL Studio assets
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             .render_work/editorial_assets
@@ -151,12 +152,13 @@ jobs:
             --render-slice \
             --job-id "${{ inputs.job_id }}" \
             --job-url "${{ inputs.job_url }}" \
+            --run-id "${{ github.run_id }}" \
             --slice-index "${{ matrix.slice }}" \
             --total-slices "${{ needs.plan.outputs.slices }}" \
             --work-dir .render_work
 
       - name: Upload rendered video slice
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: slice-${{ matrix.slice }}
           path: .render_work/outputs/slice_*.mp4
@@ -165,24 +167,24 @@ jobs:
   finalize:
     name: Concat, Mux Audio & Publish
     needs: [plan, render_slices]
-    if: always()
+    if: always() && needs.plan.result != 'cancelled' && needs.render_slices.result != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Cache pip wheels
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pip
-          key: nl-pip-v1-${{ runner.os }}
-          restore-keys: nl-pip-v1-
+          key: nl-pip-v2-${{ runner.os }}
+          restore-keys: nl-pip-v2-
 
       - name: Install lightweight HF client
         run: |
@@ -198,6 +200,7 @@ jobs:
           python3 cloud_render/editorial_cloud_runner.py \
             --mark-failed "Render failed (plan=${{ needs.plan.result }}, slices=${{ needs.render_slices.result }}). Check GitHub Actions logs." \
             --job-id "${{ inputs.job_id }}" \
+            --run-id "${{ github.run_id }}" \
             --work-dir .render_work
           exit 1
 
@@ -209,7 +212,7 @@ jobs:
           fi
 
       - name: Download all rendered slices
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: .render_work/slices
           pattern: slice-*
@@ -224,5 +227,6 @@ jobs:
             --concat-and-upload \
             --job-id "${{ inputs.job_id }}" \
             --job-url "${{ inputs.job_url }}" \
+            --run-id "${{ github.run_id }}" \
             --slices-dir .render_work/slices \
             --work-dir .render_work
