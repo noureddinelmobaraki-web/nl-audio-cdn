@@ -115,6 +115,8 @@ _LIVE_TEL_STATE: Dict[str, Any] = {
     "job_id": "",
     "last_push_ts": 0.0,
     "last_pct": -1,
+    "slices": 1,
+    "global_total_frames": 0,
 }
 
 
@@ -138,11 +140,24 @@ def emit_ass_tel(*args: Any, **kwargs: Any) -> None:
         extra: Dict[str, Any] = {}
         if kwargs.get("stage"):
             extra["stage"] = str(kwargs["stage"])
+        n_sl = max(1, int(_LIVE_TEL_STATE.get("slices") or 1))
+        g_tot = int(_LIVE_TEL_STATE.get("global_total_frames") or 0)
         if kwargs.get("current_fps") is not None:
-            extra["current_fps"] = kwargs["current_fps"]
+            try:
+                extra["current_fps"] = round(float(kwargs["current_fps"]) * n_sl, 1)
+            except Exception:
+                extra["current_fps"] = kwargs["current_fps"]
         if kwargs.get("frame") is not None:
-            extra["frame"] = kwargs["frame"]
-        if kwargs.get("total_frames") is not None:
+            try:
+                est_frame = int(round(float(kwargs["frame"]) * n_sl))
+                if g_tot > 0:
+                    est_frame = min(g_tot, est_frame)
+                extra["frame"] = est_frame
+            except Exception:
+                extra["frame"] = kwargs["frame"]
+        if g_tot > 0:
+            extra["total_frames"] = g_tot
+        elif kwargs.get("total_frames") is not None:
             extra["total_frames"] = kwargs["total_frames"]
         write_and_upload_status(
             _LIVE_TEL_STATE["work_dir"],
@@ -447,12 +462,20 @@ def get_smart_gpu_encoder_args(
     **kwargs: Any,
 ) -> List[str]:
     """Deterministic high-quality CPU libx264 encoder matching ass.py call signature."""
-    crf = "17" if str(quality_preset).lower() in ("master", "ultra") else "19"
+    q_tier = str(quality_preset).lower()
+    crf = "18" if q_tier in ("master", "ultra") else "20"
     preset = os.environ.get("NL_X264_PRESET", "veryfast" if fast_preset else "medium")
+    q_res = str(quality or "1080p").lower()
+    maxrate_map = {"720p": "8M", "1080p": "14M", "1440p": "22M", "4k": "35M"}
+    bufsize_map = {"720p": "16M", "1080p": "28M", "1440p": "44M", "4k": "70M"}
+    maxrate = maxrate_map.get(q_res, "14M")
+    bufsize = bufsize_map.get(q_res, "28M")
     args = [
         "-c:v", "libx264",
         "-preset", preset,
         "-crf", crf,
+        "-maxrate", maxrate,
+        "-bufsize", bufsize,
         "-pix_fmt", "yuv420p",
         "-profile:v", "high",
     ]
@@ -667,6 +690,23 @@ def _download_file(url: str, dest: Path, token: Optional[str] = None, timeout: i
     return dest
 
 
+def _download_with_candidates(urls: List[str], dest: Path, token: Optional[str] = None) -> Path:
+    last_err: Optional[Exception] = None
+    seen = set()
+    for u in urls:
+        u = str(u or "").strip()
+        if not u or u in seen:
+            continue
+        seen.add(u)
+        try:
+            return _download_file(u, dest, token=token)
+        except Exception as exc:
+            last_err = exc
+    if last_err:
+        raise last_err
+    raise FileNotFoundError(f"No valid URL for {dest.name}")
+
+
 def sync_studio_assets(work_dir: Path, assets_base: str = DEFAULT_ASSETS_BASE) -> Path:
     hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HF_WRITE_TOKEN") or ""
     assets_dir = work_dir / "editorial_assets"
@@ -681,20 +721,36 @@ def sync_studio_assets(work_dir: Path, assets_base: str = DEFAULT_ASSETS_BASE) -
     _download_file(remote_manifest_url, raw_manifest_path, token=hf_token)
     raw = json.loads(raw_manifest_path.read_text(encoding="utf-8", errors="replace") or "{}")
 
+    def _candidate_urls(item: Dict[str, Any], folder: str, default_ext: str) -> Tuple[str, List[str]]:
+        raw_url = str(item.get("url") or "").strip()
+        raw_rel = str(item.get("rel_path") or item.get("file") or "").strip().lstrip("/")
+        fname = ""
+        if raw_url:
+            fname = Path(urllib.parse.urlparse(raw_url).path).name
+        if not fname and raw_rel:
+            fname = Path(raw_rel).name
+        if not fname:
+            fname = f"{item.get('id', folder)}{default_ext}"
+        cands: List[str] = []
+        if raw_url.startswith(("http://", "https://")):
+            cands.append(raw_url)
+        elif raw_url.startswith("/"):
+            cands.append(f"{assets_base}/{raw_url.lstrip('/')}")
+        cands.append(f"{assets_base}/{folder}/{urllib.parse.quote(fname)}")
+        if raw_rel:
+            cands.append(f"{assets_base}/{raw_rel}")
+            if not raw_rel.startswith(f"{folder}/"):
+                cands.append(f"{assets_base}/{folder}/{raw_rel}")
+        return fname, cands
+
     norm_overlays = []
     for item in raw.get("overlays") or []:
         if not isinstance(item, dict):
             continue
-        url = str(item.get("url") or "").strip()
-        rel = str(item.get("rel_path") or item.get("file") or "").strip().lstrip("/")
-        if not url and rel:
-            url = f"{assets_base}/{rel}"
-        if not url:
-            continue
-        fname = Path(urllib.parse.urlparse(url).path).name or f"{item.get('id', 'ov')}.png"
+        fname, cands = _candidate_urls(item, "overlays", ".png")
         local_rel = f"editorial_assets/overlays/{fname}"
         try:
-            _download_file(url, work_dir / local_rel, token=hf_token)
+            _download_with_candidates(cands, work_dir / local_rel, token=hf_token)
             entry = dict(item)
             entry["rel_path"] = local_rel
             norm_overlays.append(entry)
@@ -705,31 +761,24 @@ def sync_studio_assets(work_dir: Path, assets_base: str = DEFAULT_ASSETS_BASE) -
     for item in raw.get("frames") or []:
         if not isinstance(item, dict) or item.get("isProcedural"):
             continue
-        url = str(item.get("url") or "").strip()
-        rel = str(item.get("rel_path") or item.get("file") or "").strip().lstrip("/")
-        if not url and rel:
-            url = f"{assets_base}/{rel}"
-        if not url:
-            continue
-        fname = Path(urllib.parse.urlparse(url).path).name or f"{item.get('id', 'fr')}.png"
+        fname, cands = _candidate_urls(item, "frames", ".png")
         local_rel = f"editorial_assets/frames/{fname}"
         try:
-            _download_file(url, work_dir / local_rel, token=hf_token)
+            _download_with_candidates(cands, work_dir / local_rel, token=hf_token)
             entry = dict(item)
             entry["rel_path"] = local_rel
             norm_frames.append(entry)
         except Exception as exc:
             print(f"[warn] frame skip {fname}: {exc}", file=sys.stderr)
 
+    fonts_ok = 0
     for item in raw.get("fonts") or []:
         if not isinstance(item, dict):
             continue
-        url = str(item.get("url") or "").strip()
-        if not url:
-            continue
-        fname = Path(urllib.parse.urlparse(url).path).name or f"{item.get('id', 'font')}.ttf"
+        fname, cands = _candidate_urls(item, "fonts", ".ttf")
         try:
-            _download_file(url, fonts_dir / fname, token=hf_token)
+            _download_with_candidates(cands, fonts_dir / fname, token=hf_token)
+            fonts_ok += 1
         except Exception as exc:
             print(f"[warn] font skip {fname}: {exc}", file=sys.stderr)
 
@@ -738,7 +787,7 @@ def sync_studio_assets(work_dir: Path, assets_base: str = DEFAULT_ASSETS_BASE) -
         json.dumps({"overlays": norm_overlays, "frames": norm_frames}, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    print(f"[sync] overlays={len(norm_overlays)} frames={len(norm_frames)} fonts_dir={fonts_dir}")
+    print(f"[sync] overlays={len(norm_overlays)} frames={len(norm_frames)} fonts={fonts_ok} fonts_dir={fonts_dir}")
     return local_manifest
 
 
@@ -1138,6 +1187,8 @@ def main() -> int:
                 "job_id": job_id,
                 "last_push_ts": 0.0,
                 "last_pct": 25,
+                "slices": n_slices,
+                "global_total_frames": total_frames,
             })
             write_and_upload_status(
                 work_dir, args.hf_repo, job_id,
@@ -1192,16 +1243,53 @@ def main() -> int:
         size_mb = round(final_mp4.stat().st_size / (1024 * 1024), 2)
         write_and_upload_status(
             work_dir, args.hf_repo, job_id,
-            state="rendering", progress=94,
-            extra={"stage": "uploading", "size_mb": size_mb},
+            state="rendering", progress=91,
+            extra={"stage": "تجهيز نسخة المعاينة الخفيفة للبث الفوري...", "size_mb": size_mb},
+        )
+        preview_mp4 = work_dir / "outputs" / f"NL_Editorial_{job_id}_preview.mp4"
+        preview_url = ""
+        preview_size_mb = 0.0
+        try:
+            prev_res = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+                    "-i", str(final_mp4),
+                    "-vf", "scale=-2:720:force_original_aspect_ratio=decrease",
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                    "-maxrate", "2200k", "-bufsize", "4400k",
+                    "-pix_fmt", "yuv420p", "-profile:v", "main",
+                    "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+                    "-movflags", "+faststart",
+                    str(preview_mp4),
+                ],
+                capture_output=True, text=True, timeout=600,
+            )
+            if prev_res.returncode == 0 and preview_mp4.is_file() and preview_mp4.stat().st_size > 1000:
+                preview_size_mb = round(preview_mp4.stat().st_size / (1024 * 1024), 2)
+        except Exception as exc:
+            print(f"[warn] preview transcode skipped: {exc}", file=sys.stderr)
+
+        write_and_upload_status(
+            work_dir, args.hf_repo, job_id,
+            state="rendering", progress=95,
+            extra={"stage": "رفع النسخة الأصلية ونسخة المعاينة...", "size_mb": size_mb},
         )
         download_url = upload_to_hf_dataset(
             final_mp4, args.hf_repo, f"cloud-renders/{job_id}/{final_mp4.name}"
         )
+        if preview_mp4.is_file() and preview_size_mb > 0:
+            preview_url = upload_to_hf_dataset(
+                preview_mp4, args.hf_repo, f"cloud-renders/{job_id}/{preview_mp4.name}"
+            )
         write_and_upload_status(
             work_dir, args.hf_repo, job_id,
             state="completed", progress=100, download_url=download_url,
-            extra={"filename": final_mp4.name, "size_mb": size_mb},
+            extra={
+                "filename": final_mp4.name,
+                "size_mb": size_mb,
+                "preview_url": preview_url or download_url,
+                "preview_size_mb": preview_size_mb or size_mb,
+            },
         )
         print(f"[done] uploaded {final_mp4.name} ({size_mb} MB) -> {download_url}")
         return 0
